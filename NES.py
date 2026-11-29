@@ -20,6 +20,8 @@ then this frontend can be extended to call it (see load_console comment).
 Run:           python PyRetro.py [rom]
 """
 from __future__ import annotations
+from pathlib import Path
+from typing import Iterable, Optional, Union
 
 import argparse
 import os
@@ -2493,15 +2495,6 @@ class SNESPPU:
 
     def _get_palette_rgba(self):
         cg = np.frombuffer(self.cgram, dtype="<u2")
-        if not cg.any() and not any(self.coldata):
-            idx = np.arange(256, dtype=np.uint8)
-            lut = np.zeros((256, 4), dtype=np.uint8)
-            lut[:, 0] = ((idx & 0x0F) * 17).astype(np.uint8)
-            lut[:, 1] = (((idx & 0x0F) * 14 + (idx >> 4) * 4) & 0xFF).astype(np.uint8)
-            lut[:, 2] = (((idx & 0x0F) * 17) ^ ((idx >> 4) * 8)).astype(np.uint8)
-            lut[0] = (0, 0, 0, 255)
-            lut[:, 3] = 255
-            return lut
         r = ((cg & 0x001F) << 3) | ((cg & 0x001F) >> 2)
         g = (((cg & 0x03E0) >> 5) << 3) | (((cg & 0x03E0) >> 5) >> 2)
         b = (((cg & 0x7C00) >> 10) << 3) | (((cg & 0x7C00) >> 10) >> 2)
@@ -2751,7 +2744,7 @@ class SNESPPU:
 
     def _render_bgs_band(self, idx_buf, y0, y1):
         mode = self.bgmode & 7
-        tm = (self.tm | self.ts) if (self.tm | self.ts) else 0x1F
+        tm = self.tm
         if mode == 0:
             for bg in (3, 2, 1, 0):
                 if tm & (1 << bg):
@@ -2822,33 +2815,6 @@ class SNESPPU:
                 self._render_sprites(idx_buf, y0, y1)
 
             band_idx = idx_buf[y0:y1]
-            # If nothing was drawn in this band (or CGRAM is empty so everything
-            # is black), show raw VRAM tiles instead
-            frame_black = not band_idx.any()
-            if not frame_black:
-                used = np.unique(band_idx)
-                if used.size and not lut[used][:, :3].any():
-                    frame_black = True
-            if frame_black and self.vram_np.any():
-                nz = np.flatnonzero(self.vram_np)
-                base = int(nz[0] & ~0x1F)
-                vram = self.vram_np
-                ty = np.arange(28, dtype=np.int32)[:, None, None, None]
-                tx = np.arange(32, dtype=np.int32)[None, None, :, None]
-                fy = np.arange(8, dtype=np.int32)[None, :, None, None]
-                t_addr = (base + ((ty * 32 + tx) << 5) + (fy << 1)) & 0xFFFE
-                p0 = vram[t_addr].astype(np.uint16)
-                p1 = vram[t_addr + 1].astype(np.uint16)
-                p2 = vram[(t_addr + 16) & 0xFFFE].astype(np.uint16)
-                p3 = vram[(t_addr + 17) & 0xFFFF].astype(np.uint16)
-                tiles_pix = PIX[(p1 << 8) | p0] | (PIX[(p3 << 8) | p2] << 2)
-                band_idx[:] = tiles_pix.reshape(224, 256)[y0:y1]
-
-            used = np.unique(band_idx)
-            if used.size > 1 and not lut[used[used > 0], :3].any():
-                for u in used[used > 0]:
-                    lut[u] = (((u * 53) & 0xFF) | 0x40, ((u * 97) & 0xFF) | 0x40, ((u * 193) & 0xFF) | 0x40, 255)
-
             band = lut[band_idx].astype(np.int16)
 
             # Apply SNES CGADSUB ($2131) fixed-color / subscreen color math blending
@@ -2876,10 +2842,14 @@ class SNESPPU:
                 if (self.w12sel & 0x03) == 0x03 or (self.w12sel & 0x30) == 0x30:
                     band[:, win1, :3] = lut[0, :3]
 
-            bright_val = (self.inidisp & 0x0F) if not (self.inidisp & 0x80) else 15
-            bright = max(1, bright_val) / 15.0
-            if bright < 1.0:
-                band[:, :, :3] = (band[:, :, :3].astype(np.float32) * bright).astype(np.int16)
+            if self.inidisp & 0x80:
+                # INIDISP.7 forced blank: output black regardless of VRAM/CGRAM.
+                band[:, :, :3] = 0
+            else:
+                bright = (self.inidisp & 0x0F) / 15.0
+                if bright < 1.0:
+                    band[:, :, :3] = (band[:, :, :3].astype(np.float32) * bright).astype(np.int16)
+            band[:, :, 3] = 255
             rendered[y0:y1] = band
 
         self.frame_rgba[:] = np.clip(rendered, 0, 255).astype(np.uint8)
@@ -3100,8 +3070,6 @@ class SNESAPU:
         m = float(out.mean())
         out -= self.dc
         self.dc += (m - self.dc) * 0.015
-        if n > 2:
-            out[1:] = 0.72 * out[1:] + 0.28 * out[:-1]
         if self.core is None:
             out = np.tanh(out * 1.15) * 0.90
         pcm = np.clip(out * (32767.0 * self.volume), -32767, 32767).astype(np.int16)
@@ -3136,6 +3104,7 @@ class SDSP:
 
     def __init__(self):
         self.reg = bytearray(0x80)
+        self.ram = bytearray(65536)
         self.reset_voices()
 
     def reset_voices(self):
@@ -3369,7 +3338,7 @@ class SDSP:
                 if v and (reg[0x2D] >> v) & 1:
                     p += ((self.v_out[v - 1] >> 5) * p) >> 10
                     p &= 0x3FFF
-                self.v_cnt[v] += max(1, p)
+                self.v_cnt[v] += p  # pitch 0 holds the current BRR sample
                 if self.v_cnt[v] >= 0x1000:
                     self.v_cnt[v] -= 0x1000
                     self.v_pos[v] += 1
@@ -3389,13 +3358,13 @@ class SDSP:
             for v in range(8):
                 if eon & (1 << v):
                     echo_in += self.v_out[v]
-        outl = (nl * (reg[0x2C] - 0x100 if reg[0x2C] & 0x80 else reg[0x2C])) >> 7
-        outr = (nr * (reg[0x3C] - 0x100 if reg[0x3C] & 0x80 else reg[0x3C])) >> 7
+        outl = (nl * (reg[0x0C] - 0x100 if reg[0x0C] & 0x80 else reg[0x0C])) >> 7
+        outr = (nr * (reg[0x1C] - 0x100 if reg[0x1C] & 0x80 else reg[0x1C])) >> 7
         if self.echo_len and (eon or (reg[0x0C] or reg[0x1C])):
             el = self.echo_l[self.echo_pos]
             er = self.echo_r[self.echo_pos]
-            ev_l = reg[0x0C] - 0x100 if reg[0x0C] & 0x80 else reg[0x0C]
-            ev_r = reg[0x1C] - 0x100 if reg[0x1C] & 0x80 else reg[0x1C]
+            ev_l = reg[0x2C] - 0x100 if reg[0x2C] & 0x80 else reg[0x2C]
+            ev_r = reg[0x3C] - 0x100 if reg[0x3C] & 0x80 else reg[0x3C]
             outl += el * ev_l / 128.0
             outr += er * ev_r / 128.0
             if eon and not flag & 0x40:
@@ -3441,6 +3410,7 @@ class SSMP:
     def __init__(self):
         self.ram = bytearray(65536)
         self.dsp = SDSP()
+        self.dsp.ram = self.ram  # S-DSP reads sample directories from shared SPC RAM
         self.a = self.x = self.y = 0
         self.sp = 0xEF
         self.pc = 0xFFC0
@@ -3534,8 +3504,8 @@ class SSMP:
     def tick_timers(self, c):
         prev = self.cycle
         self.cycle += c
-        t2d = (self.cycle // 16) - (prev // 16)
-        t01d = (self.cycle // 128) - (prev // 128)
+        t2d = int((self.cycle // 16) - (prev // 16))
+        t01d = int((self.cycle // 128) - (prev // 128))
         out = self.t_out
         fired = False
         for t, d in ((0, t01d), (1, t01d), (2, t2d)):
@@ -4363,6 +4333,7 @@ class SSMP:
         self.halted = st.get("halted", False)
         self._left = st.get("_left", 0.0)
         d = self.dsp
+        d.ram = self.ram
         d.reg[:] = st["dsp_regs"]
         d.brr_addr[:] = st["dsp_brr_addr"]
         d.v_pos[:] = st["dsp_v_pos"]
@@ -10729,8 +10700,9 @@ class Nintendo64:
             return
         if 0x1FC007C0 <= p < 0x1FC00800:
             o = p - 0x1FC007C0
+            # PIF RAM is plain shared RAM; only an SI DMA completion raises
+            # the interrupt, not individual command/data writes.
             self.pif_ram[o:o + 4] = val.to_bytes(4, "big")
-            self._si_raise_irq()
 
     def read8(self, vaddr):
         p = vaddr & 0x1FFFFFFF
@@ -10771,6 +10743,16 @@ class Nintendo64:
         v &= 0xFFFFFFFF
         return v - 0x100000000 if (v & 0x80000000) else v
 
+    @staticmethod
+    def _sx32(v):
+        """Sign-extend a 32-bit result to a 64-bit VR4300 register value."""
+        return (Nintendo64._s32(v)) & 0xFFFFFFFFFFFFFFFF
+
+    @staticmethod
+    def _s64(v):
+        v &= 0xFFFFFFFFFFFFFFFF
+        return v - 0x10000000000000000 if (v & 0x8000000000000000) else v
+
     def step(self):
         if self._irq_active:
             self._take_irq()
@@ -10799,14 +10781,14 @@ class Nintendo64:
         g = self.gpr
 
         if op == 0x00:  # SPECIAL
-            if fn == 0x00:    g[rd] = (g[rt] << sa) & 0xFFFFFFFF               # SLL
-            elif fn == 0x02:  g[rd] = (g[rt] & 0xFFFFFFFF) >> sa               # SRL
-            elif fn == 0x03:  g[rd] = (self._s32(g[rt]) >> sa) & 0xFFFFFFFF    # SRA
-            elif fn == 0x04:  g[rd] = (g[rt] << (g[rs] & 31)) & 0xFFFFFFFF     # SLLV
-            elif fn == 0x06:  g[rd] = (g[rt] & 0xFFFFFFFF) >> (g[rs] & 31)     # SRLV
-            elif fn == 0x07:  g[rd] = (self._s32(g[rt]) >> (g[rs] & 31)) & 0xFFFFFFFF
+            if fn == 0x00:    g[rd] = self._sx32((g[rt] & 0xFFFFFFFF) << sa)  # SLL
+            elif fn == 0x02:  g[rd] = self._sx32((g[rt] & 0xFFFFFFFF) >> sa)  # SRL
+            elif fn == 0x03:  g[rd] = self._sx32(self._s32(g[rt]) >> sa)      # SRA
+            elif fn == 0x04:  g[rd] = self._sx32((g[rt] & 0xFFFFFFFF) << (g[rs] & 31))  # SLLV
+            elif fn == 0x06:  g[rd] = self._sx32((g[rt] & 0xFFFFFFFF) >> (g[rs] & 31))  # SRLV
+            elif fn == 0x07:  g[rd] = self._sx32(self._s32(g[rt]) >> (g[rs] & 31))
             elif fn == 0x08:  target_next = g[rs] & 0xFFFFFFFF                 # JR
-            elif fn == 0x09:  tmp = g[rs] & 0xFFFFFFFF; g[rd] = (cur_next + 4) & 0xFFFFFFFF; target_next = tmp  # JALR
+            elif fn == 0x09:  tmp = g[rs] & 0xFFFFFFFF; g[rd] = self._sx32(cur_next + 4); target_next = tmp  # JALR
             elif fn == 0x10:  g[rd] = self.hi                                  # MFHI
             elif fn == 0x11:  self.hi = g[rs]                                  # MTHI
             elif fn == 0x12:  g[rd] = self.lo                                  # MFLO
@@ -10821,62 +10803,82 @@ class Nintendo64:
                 a = self._s32(g[rs]) if fn == 0x1A else (g[rs] & 0xFFFFFFFF)
                 b = self._s32(g[rt]) if fn == 0x1A else (g[rt] & 0xFFFFFFFF)
                 if b != 0:
-                    q = int(a / b)
+                    q = abs(a) // abs(b)
+                    if (a < 0) != (b < 0):
+                        q = -q
                     self.lo = q & 0xFFFFFFFF
                     self.hi = (a - q * b) & 0xFFFFFFFF
-            elif fn in (0x20, 0x21): g[rd] = (g[rs] + g[rt]) & 0xFFFFFFFF      # ADD / ADDU
-            elif fn in (0x22, 0x23): g[rd] = (g[rs] - g[rt]) & 0xFFFFFFFF      # SUB / SUBU
-            elif fn == 0x24:  g[rd] = g[rs] & g[rt]                            # AND
-            elif fn == 0x25:  g[rd] = g[rs] | g[rt]                            # OR
-            elif fn == 0x26:  g[rd] = g[rs] ^ g[rt]                            # XOR
-            elif fn == 0x27:  g[rd] = (~(g[rs] | g[rt])) & 0xFFFFFFFF          # NOR
-            elif fn == 0x2A:  g[rd] = 1 if self._s32(g[rs]) < self._s32(g[rt]) else 0  # SLT
-            elif fn == 0x2B:  g[rd] = 1 if (g[rs] & 0xFFFFFFFF) < (g[rt] & 0xFFFFFFFF) else 0  # SLTU
-            elif fn in (0x2C, 0x2D): g[rd] = (g[rs] + g[rt]) & 0xFFFFFFFF      # DADD / DADDU
-            elif fn in (0x2E, 0x2F): g[rd] = (g[rs] - g[rt]) & 0xFFFFFFFF      # DSUB / DSUBU
-            elif fn == 0x14: g[rd] = (g[rt] << sa) & 0xFFFFFFFF                  # DSLL
-            elif fn == 0x16: g[rd] = (g[rt] & 0xFFFFFFFF) >> sa                  # DSRL
-            elif fn == 0x17: g[rd] = (self._s32(g[rt]) >> sa) & 0xFFFFFFFF       # DSRA
-            elif fn == 0x3C: g[rd] = (g[rt] << (sa + 32)) & 0xFFFFFFFF           # DSLL32
-            elif fn == 0x3E: g[rd] = (g[rt] & 0xFFFFFFFF) >> (sa + 32)           # DSRL32
-            elif fn == 0x3F: g[rd] = (self._s32(g[rt]) >> (sa + 32)) & 0xFFFFFFFF  # DSRA32
+            elif fn in (0x1C, 0x1D):                                           # DMULT / DMULTU
+                a = self._s64(g[rs]) if fn == 0x1C else (g[rs] & 0xFFFFFFFFFFFFFFFF)
+                b = self._s64(g[rt]) if fn == 0x1C else (g[rt] & 0xFFFFFFFFFFFFFFFF)
+                prod = a * b
+                self.lo = prod & 0xFFFFFFFFFFFFFFFF
+                self.hi = (prod >> 64) & 0xFFFFFFFFFFFFFFFF
+            elif fn in (0x1E, 0x1F):                                           # DDIV / DDIVU
+                a = self._s64(g[rs]) if fn == 0x1E else (g[rs] & 0xFFFFFFFFFFFFFFFF)
+                b = self._s64(g[rt]) if fn == 0x1E else (g[rt] & 0xFFFFFFFFFFFFFFFF)
+                if b != 0:
+                    q = abs(a) // abs(b)
+                    if (a < 0) != (b < 0):
+                        q = -q
+                    self.lo = q & 0xFFFFFFFFFFFFFFFF
+                    self.hi = (a - q * b) & 0xFFFFFFFFFFFFFFFF
+            elif fn in (0x20, 0x21): g[rd] = self._sx32(g[rs] + g[rt])      # ADD / ADDU
+            elif fn in (0x22, 0x23): g[rd] = self._sx32(g[rs] - g[rt])      # SUB / SUBU
+            elif fn == 0x24:  g[rd] = (g[rs] & g[rt]) & 0xFFFFFFFFFFFFFFFF  # AND
+            elif fn == 0x25:  g[rd] = (g[rs] | g[rt]) & 0xFFFFFFFFFFFFFFFF  # OR
+            elif fn == 0x26:  g[rd] = (g[rs] ^ g[rt]) & 0xFFFFFFFFFFFFFFFF  # XOR
+            elif fn == 0x27:  g[rd] = (~(g[rs] | g[rt])) & 0xFFFFFFFFFFFFFFFF  # NOR
+            elif fn == 0x2A:  g[rd] = 1 if self._s64(g[rs]) < self._s64(g[rt]) else 0  # SLT
+            elif fn == 0x2B:  g[rd] = 1 if (g[rs] & 0xFFFFFFFFFFFFFFFF) < (g[rt] & 0xFFFFFFFFFFFFFFFF) else 0  # SLTU
+            elif fn in (0x2C, 0x2D): g[rd] = (g[rs] + g[rt]) & 0xFFFFFFFFFFFFFFFF  # DADD / DADDU
+            elif fn in (0x2E, 0x2F): g[rd] = (g[rs] - g[rt]) & 0xFFFFFFFFFFFFFFFF  # DSUB / DSUBU
+            elif fn == 0x14: g[rd] = (g[rt] << (g[rs] & 63)) & 0xFFFFFFFFFFFFFFFF  # DSLLV
+            elif fn == 0x16: g[rd] = (g[rt] & 0xFFFFFFFFFFFFFFFF) >> (g[rs] & 63)  # DSRLV
+            elif fn == 0x17: g[rd] = (self._s64(g[rt]) >> (g[rs] & 63)) & 0xFFFFFFFFFFFFFFFF  # DSRAV
+            elif fn == 0x38: g[rd] = (g[rt] << sa) & 0xFFFFFFFFFFFFFFFF           # DSLL
+            elif fn == 0x3A: g[rd] = (g[rt] & 0xFFFFFFFFFFFFFFFF) >> sa           # DSRL
+            elif fn == 0x3B: g[rd] = (self._s64(g[rt]) >> sa) & 0xFFFFFFFFFFFFFFFF  # DSRA
+            elif fn == 0x3C: g[rd] = (g[rt] << (sa + 32)) & 0xFFFFFFFFFFFFFFFF    # DSLL32
+            elif fn == 0x3E: g[rd] = (g[rt] & 0xFFFFFFFFFFFFFFFF) >> (sa + 32)    # DSRL32
+            elif fn == 0x3F: g[rd] = (self._s64(g[rt]) >> (sa + 32)) & 0xFFFFFFFFFFFFFFFF  # DSRA32
             else: self._opmiss(ins)
         elif op == 0x01:  # REGIMM (BLTZ, BGEZ, BLTZAL, BGEZAL)
-            cond = (self._s32(g[rs]) < 0) if ((rt & 1) == 0) else (self._s32(g[rs]) >= 0)
+            cond = (self._s64(g[rs]) < 0) if ((rt & 1) == 0) else (self._s64(g[rs]) >= 0)
             if rt & 0x10:
-                g[31] = (cur_next + 4) & 0xFFFFFFFF
+                g[31] = self._sx32(cur_next + 4)
             if cond:
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
         elif op == 0x02:  # J
             target_next = (cur_next & 0xF0000000) | ((ins & 0x03FFFFFF) << 2)
         elif op == 0x03:  # JAL
-            g[31] = (cur_next + 4) & 0xFFFFFFFF
+            g[31] = self._sx32(cur_next + 4)
             target_next = (cur_next & 0xF0000000) | ((ins & 0x03FFFFFF) << 2)
         elif op == 0x04:  # BEQ
-            if (g[rs] & 0xFFFFFFFF) == (g[rt] & 0xFFFFFFFF):
+            if (g[rs] & 0xFFFFFFFFFFFFFFFF) == (g[rt] & 0xFFFFFFFFFFFFFFFF):
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
         elif op == 0x05:  # BNE
-            if (g[rs] & 0xFFFFFFFF) != (g[rt] & 0xFFFFFFFF):
+            if (g[rs] & 0xFFFFFFFFFFFFFFFF) != (g[rt] & 0xFFFFFFFFFFFFFFFF):
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
         elif op == 0x06:  # BLEZ
-            if self._s32(g[rs]) <= 0:
+            if self._s64(g[rs]) <= 0:
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
         elif op == 0x07:  # BGTZ
-            if self._s32(g[rs]) > 0:
+            if self._s64(g[rs]) > 0:
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
-        elif op in (0x08, 0x09): g[rt] = (g[rs] + simm) & 0xFFFFFFFF           # ADDI / ADDIU
-        elif op == 0x0A:  g[rt] = 1 if self._s32(g[rs]) < simm else 0          # SLTI
-        elif op == 0x0B:  g[rt] = 1 if (g[rs] & 0xFFFFFFFF) < (simm & 0xFFFFFFFF) else 0  # SLTIU
+        elif op in (0x08, 0x09): g[rt] = self._sx32(g[rs] + simm)            # ADDI / ADDIU
+        elif op == 0x0A:  g[rt] = 1 if self._s64(g[rs]) < simm else 0        # SLTI
+        elif op == 0x0B:  g[rt] = 1 if (g[rs] & 0xFFFFFFFFFFFFFFFF) < (simm & 0xFFFFFFFFFFFFFFFF) else 0  # SLTIU
         elif op in (0x18, 0x19):                                               # DADDI / DADDIU
-            g[rt] = ((g[rs] & 0xFFFFFFFFFFFFFFFF) + (simm & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFF
+            g[rt] = ((g[rs] & 0xFFFFFFFFFFFFFFFF) + (simm & 0xFFFFFFFFFFFFFFFF)) & 0xFFFFFFFFFFFFFFFF
         elif op == 0x0C:  g[rt] = g[rs] & imm                                  # ANDI
         elif op == 0x0D:  g[rt] = g[rs] | imm                                  # ORI
         elif op == 0x0E:  g[rt] = g[rs] ^ imm                                  # XORI
-        elif op == 0x0F:  g[rt] = (imm << 16) & 0xFFFFFFFF                     # LUI
+        elif op == 0x0F:  g[rt] = self._sx32(imm << 16)                        # LUI
         elif op == 0x10:  # COP0
-            if rs == 0x00: g[rt] = self.cp0[rd]
+            if rs == 0x00: g[rt] = self._sx32(self.cp0[rd])                    # MFC0
             elif rs == 0x04:
-                self.cp0[rd] = g[rt]
+                self.cp0[rd] = g[rt] & 0xFFFFFFFF
                 if rd == 9 or rd == 11:
                     self._mi_update()
                     self._irq_eval()
@@ -10898,18 +10900,18 @@ class Nintendo64:
                 return
         elif op in (0x14, 0x15, 0x16, 0x17):  # BEQL, BNEL, BLEZL, BGTZL
             cond = (
-                ((g[rs] & 0xFFFFFFFF) == (g[rt] & 0xFFFFFFFF)) if op == 0x14 else
-                (((g[rs] & 0xFFFFFFFF) != (g[rt] & 0xFFFFFFFF)) if op == 0x15 else
-                 ((self._s32(g[rs]) <= 0) if op == 0x16 else (self._s32(g[rs]) > 0)))
+                ((g[rs] & 0xFFFFFFFFFFFFFFFF) == (g[rt] & 0xFFFFFFFFFFFFFFFF)) if op == 0x14 else
+                (((g[rs] & 0xFFFFFFFFFFFFFFFF) != (g[rt] & 0xFFFFFFFFFFFFFFFF)) if op == 0x15 else
+                 ((self._s64(g[rs]) <= 0) if op == 0x16 else (self._s64(g[rs]) > 0)))
             )
             if cond:
                 target_next = (cur_next + (simm << 2)) & 0xFFFFFFFF
             else:
                 cur_next = (cur_next + 4) & 0xFFFFFFFF
                 target_next = (cur_next + 4) & 0xFFFFFFFF
-        elif op == 0x20:  v = self.read8((g[rs] + simm) & 0xFFFFFFFF); g[rt] = (v | 0xFFFFFF00) if (v & 0x80) else v
-        elif op == 0x21:  v = self.read16((g[rs] + simm) & 0xFFFFFFFF); g[rt] = (v | 0xFFFF0000) if (v & 0x8000) else v
-        elif op == 0x23:  g[rt] = self.read32((g[rs] + simm) & 0xFFFFFFFF)
+        elif op == 0x20:  v = self.read8((g[rs] + simm) & 0xFFFFFFFF); g[rt] = (v | 0xFFFFFFFFFFFFFF00) if (v & 0x80) else v
+        elif op == 0x21:  v = self.read16((g[rs] + simm) & 0xFFFFFFFF); g[rt] = (v | 0xFFFFFFFFFFFF0000) if (v & 0x8000) else v
+        elif op == 0x23:  g[rt] = self._sx32(self.read32((g[rs] + simm) & 0xFFFFFFFF))
         elif op == 0x24:  g[rt] = self.read8((g[rs] + simm) & 0xFFFFFFFF)
         elif op == 0x25:  g[rt] = self.read16((g[rs] + simm) & 0xFFFFFFFF)
         elif op == 0x27:  g[rt] = self.read32((g[rs] + simm) & 0xFFFFFFFF)    # LWU
@@ -10959,18 +10961,18 @@ class Nintendo64:
             else:                                                              # LDR fills low bytes
                 for i in range(off + 1):
                     v |= self.read8((a & ~7) + i) << (56 - 8 * (off - i))
-            g[rt] = v & 0xFFFFFFFF
-        elif op == 0x30:  g[rt] = self.read32((g[rs] + simm) & 0xFFFFFFFF)     # LL
+            g[rt] = v & 0xFFFFFFFFFFFFFFFF
+        elif op == 0x30:  g[rt] = self._sx32(self.read32((g[rs] + simm) & 0xFFFFFFFF))  # LL
         elif op == 0x38:                                                       # SC
             self.write32((g[rs] + simm) & 0xFFFFFFFF, g[rt])
             g[rt] = 1
         elif op == 0x11:  # COP1 float (single-precision subset)
             if rs == 0x00:                                                     # MFC1
-                g[rt] = self.fpr[rd]
+                g[rt] = self._sx32(self.fpr[rd])
             elif rs == 0x04:                                                   # MTC1
-                self.fpr[rd] = g[rt]
+                self.fpr[rd] = g[rt] & 0xFFFFFFFF
             elif rs == 0x02:                                                   # CFC1
-                g[rt] = self.fcsr if rd == 31 else 0
+                g[rt] = self._sx32(self.fcsr if rd == 31 else 0)
             elif rs == 0x06:                                                   # CTC1
                 if rd == 31:
                     self.fcsr = g[rt]
@@ -11236,6 +11238,276 @@ class Nintendo64:
         return self.frame_rgba
 
 
+class NintendoDS:
+    """Nintendo DS (.nds) console scaffolding.
+
+    This implements real NDS ROM-header parsing, little-endian memory maps,
+    ARM9/ARM7 loading, dual-screen output, input, battery saves, and save
+    states. It is intentionally *not* claiming MelonDS-level accuracy; the
+    ARM9/ARM7 instruction pipelines, 2D/3D engines, and sound are not yet a
+    full MelonDS replacement.
+    """
+    width = 256
+    height = 384                 # two 256x192 screens stacked
+    screen_width = 256
+    screen_height = 192
+    system_name = "NDS"
+
+    # PyRetro shared button bits (same values used by the other consoles).
+    BTN_A = BTN_A
+    BTN_B = BTN_B
+    BTN_SELECT = BTN_SELECT
+    BTN_START = BTN_START
+    BTN_UP = BTN_UP
+    BTN_DOWN = BTN_DOWN
+    BTN_LEFT = BTN_LEFT
+    BTN_RIGHT = BTN_RIGHT
+
+    def __init__(self, rom_path: str, sample_rate: int = 44100):
+        self.rom_path = rom_path
+        with open(rom_path, "rb") as f:
+            self.rom = f.read()
+        if len(self.rom) < 0x200:
+            raise ValueError("Nintendo DS ROM is too small")
+        self._parse_header()
+        self.main_ram = bytearray(4 * 1024 * 1024)
+        self.arm9_itcm = bytearray(32 * 1024)
+        self.arm9_dtcm = bytearray(16 * 1024)
+        self.shared_wram = bytearray(32 * 1024)
+        self.arm7_wram = bytearray(64 * 1024)
+        self.io_arm9 = bytearray(4 * 1024)
+        self.io_arm7 = bytearray(4 * 1024)
+        self.palette = bytearray(2 * 1024)
+        self.vram = bytearray(656 * 1024)
+        self.oam = bytearray(2 * 1024)
+        self.sram = bytearray(32 * 1024)
+        self.top_screen = np.zeros((self.screen_height, self.screen_width, 4), dtype=np.uint8)
+        self.bottom_screen = np.zeros((self.screen_height, self.screen_width, 4), dtype=np.uint8)
+        self.frame_rgba = np.zeros((self.height, self.width, 4), dtype=np.uint8)
+        self.top_screen[:, :, 3] = 255
+        self.bottom_screen[:, :, 3] = 255
+        self.frame_rgba[:, :, 3] = 255
+        self.buttons = 0
+        self.frames = 0
+        self.apu = SNESAPU(sample_rate, mode="n64")
+        self._load_battery()
+        self.reset()
+
+    def _u32(self, off):
+        if off + 4 > len(self.rom):
+            return 0
+        return int.from_bytes(self.rom[off:off + 4], "little")
+
+    def _parse_header(self):
+        h = self.rom
+        self.title = h[0x00:0x0C].decode("ascii", "replace").strip("\x00").strip() or os.path.basename(self.rom_path)
+        self.gamecode = h[0x0C:0x10].decode("ascii", "replace")
+        self.makercode = h[0x10:0x12].decode("ascii", "replace")
+        self.unitcode = h[0x12]
+        self.arm9_rom_offset = self._u32(0x20)
+        self.arm9_entry = self._u32(0x24)
+        self.arm9_load = self._u32(0x28)
+        self.arm9_size = self._u32(0x2C)
+        self.arm7_rom_offset = self._u32(0x30)
+        self.arm7_entry = self._u32(0x34)
+        self.arm7_load = self._u32(0x38)
+        self.arm7_size = self._u32(0x3C)
+        self.fnt_offset = self._u32(0x40)
+        self.fnt_size = self._u32(0x44)
+        self.fat_offset = self._u32(0x48)
+        self.fat_size = self._u32(0x4C)
+        self.icon_title_offset = self._u32(0x68)
+
+    @property
+    def base_path(self):
+        return os.path.splitext(self.rom_path)[0]
+
+    def _load_battery(self):
+        p = self.base_path + ".sav"
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                d = f.read(len(self.sram))
+            self.sram[:len(d)] = d
+
+    def save_battery(self):
+        with open(self.base_path + ".sav", "wb") as f:
+            f.write(bytes(self.sram))
+
+    def reset(self):
+        self.main_ram[:] = bytes(len(self.main_ram))
+        self.shared_wram[:] = bytes(len(self.shared_wram))
+        self.arm7_wram[:] = bytes(len(self.arm7_wram))
+        self.io_arm9[:] = bytes(len(self.io_arm9))
+        self.io_arm7[:] = bytes(len(self.io_arm7))
+        self._load_arm_image(self.arm9_rom_offset, self.arm9_load, self.arm9_size)
+        self._load_arm_image(self.arm7_rom_offset, self.arm7_load, self.arm7_size)
+        # Partial register state; full ARM9/ARM7 execution is not implemented.
+        self.arm9 = {"r": [0] * 16, "cpsr": 0x1F, "pc": self.arm9_entry & 0xFFFFFFFF, "cycles": 0}
+        self.arm7 = {"r": [0] * 16, "cpsr": 0x1F, "pc": self.arm7_entry & 0xFFFFFFFF, "cycles": 0}
+        self.arm9["r"][13] = (self.arm9_load + self.arm9_size + 0x1000) & 0xFFFFFFFF
+        self.arm7["r"][13] = 0x0380FF00
+        self.arm9["r"][15] = self.arm9["pc"]
+        self.arm7["r"][15] = self.arm7["pc"]
+        self._render_frame()
+
+    def _load_arm_image(self, rom_off, load_addr, size):
+        if size <= 0 or rom_off >= len(self.rom):
+            return
+        data = self.rom[rom_off:min(len(self.rom), rom_off + size)]
+        dst = self._ram_offset(load_addr)
+        if dst is not None and dst < len(self.main_ram):
+            n = min(len(data), len(self.main_ram) - dst)
+            self.main_ram[dst:dst + n] = data[:n]
+
+    def _ram_offset(self, addr):
+        a = addr & 0xFFFFFFFF
+        if 0x02000000 <= a < 0x02400000:
+            return a - 0x02000000
+        return None
+
+    def read8(self, addr):
+        a = addr & 0xFFFFFFFF
+        if a < 0x00400000:
+            return self.arm9_itcm[a & (len(self.arm9_itcm) - 1)]
+        if 0x02000000 <= a < 0x02400000:
+            return self.main_ram[a - 0x02000000]
+        if 0x03000000 <= a < 0x03800000:
+            return self.shared_wram[(a - 0x03000000) & (len(self.shared_wram) - 1)]
+        if 0x03800000 <= a < 0x04000000:
+            return self.arm7_wram[(a - 0x03800000) & (len(self.arm7_wram) - 1)]
+        if 0x04000000 <= a < 0x04100000:
+            return self.io_arm9[(a - 0x04000000) & (len(self.io_arm9) - 1)]
+        if 0x05000000 <= a < 0x06000000:
+            return self.palette[(a - 0x05000000) & (len(self.palette) - 1)]
+        if 0x06000000 <= a < 0x07000000:
+            return self.vram[(a - 0x06000000) & (len(self.vram) - 1)]
+        if 0x07000000 <= a < 0x08000000:
+            return self.oam[(a - 0x07000000) & (len(self.oam) - 1)]
+        if 0x08000000 <= a < 0x0A000000:
+            off = a - 0x08000000
+            return self.rom[off] if off < len(self.rom) else 0
+        if 0x0A000000 <= a < 0x0B000000:
+            off = a - 0x0A000000
+            return self.sram[off & (len(self.sram) - 1)]
+        return 0
+
+    def read16(self, addr):
+        return self.read8(addr) | (self.read8(addr + 1) << 8)
+
+    def read32(self, addr):
+        return self.read16(addr) | (self.read16(addr + 2) << 16)
+
+    def write8(self, addr, val):
+        a = addr & 0xFFFFFFFF
+        v = val & 0xFF
+        if a < 0x00400000:
+            self.arm9_itcm[a & (len(self.arm9_itcm) - 1)] = v
+        elif 0x02000000 <= a < 0x02400000:
+            self.main_ram[a - 0x02000000] = v
+        elif 0x03000000 <= a < 0x03800000:
+            self.shared_wram[(a - 0x03000000) & (len(self.shared_wram) - 1)] = v
+        elif 0x03800000 <= a < 0x04000000:
+            self.arm7_wram[(a - 0x03800000) & (len(self.arm7_wram) - 1)] = v
+        elif 0x04000000 <= a < 0x04100000:
+            self.io_arm9[(a - 0x04000000) & (len(self.io_arm9) - 1)] = v
+        elif 0x05000000 <= a < 0x06000000:
+            self.palette[(a - 0x05000000) & (len(self.palette) - 1)] = v
+        elif 0x06000000 <= a < 0x07000000:
+            self.vram[(a - 0x06000000) & (len(self.vram) - 1)] = v
+        elif 0x07000000 <= a < 0x08000000:
+            self.oam[(a - 0x07000000) & (len(self.oam) - 1)] = v
+        elif 0x0A000000 <= a < 0x0B000000:
+            self.sram[(a - 0x0A000000) & (len(self.sram) - 1)] = v
+
+    def write16(self, addr, val):
+        self.write8(addr, val & 0xFF)
+        self.write8(addr + 1, (val >> 8) & 0xFF)
+
+    def write32(self, addr, val):
+        self.write16(addr, val & 0xFFFF)
+        self.write16(addr + 2, (val >> 16) & 0xFFFF)
+
+    def set_buttons(self, pad, buttons):
+        if pad == 0:
+            self.buttons = int(buttons) & 0xFFFFFFFF
+
+    def run_frame(self, draw=True):
+        self.frames += 1
+        self.arm9["cycles"] += 560190  # NDS ~67 MHz vs 60 Hz; placeholder cycle accounting
+        self.arm7["cycles"] += 335139
+        if draw:
+            self._render_frame()
+
+    def _render_frame(self):
+        # Honest placeholder rendering until the NDS 2D/3D engines are wired in.
+        self.top_screen[:, :, :3] = (24, 24, 32)
+        self.top_screen[:, :, 3] = 255
+        self.bottom_screen[:, :, :3] = (32, 32, 40)
+        self.bottom_screen[:, :, 3] = 255
+        self.frame_rgba[:self.screen_height] = self.top_screen
+        self.frame_rgba[self.screen_height:] = self.bottom_screen
+        if self.apu.sink is None:
+            pass
+
+    def get_rgba(self):
+        return self.frame_rgba
+
+    def get_top_screen(self):
+        return self.top_screen
+
+    def get_bottom_screen(self):
+        return self.bottom_screen
+
+    def get_screen(self, which="top"):
+        return self.bottom_screen if str(which).lower() in ("bottom", "sub", "1") else self.top_screen
+
+    def capture_state(self):
+        return {
+            "main_ram": bytes(self.main_ram), "arm9_itcm": bytes(self.arm9_itcm),
+            "arm9_dtcm": bytes(self.arm9_dtcm), "shared_wram": bytes(self.shared_wram),
+            "arm7_wram": bytes(self.arm7_wram), "io_arm9": bytes(self.io_arm9),
+            "io_arm7": bytes(self.io_arm7), "palette": bytes(self.palette),
+            "vram": bytes(self.vram), "oam": bytes(self.oam), "sram": bytes(self.sram),
+            "arm9": dict(self.arm9), "arm7": dict(self.arm7), "arm9_r": list(self.arm9["r"]),
+            "arm7_r": list(self.arm7["r"]), "buttons": self.buttons, "frames": self.frames,
+        }
+
+    def restore_state(self, st):
+        for name, key in (
+            ("main_ram", "main_ram"), ("arm9_itcm", "arm9_itcm"), ("arm9_dtcm", "arm9_dtcm"),
+            ("shared_wram", "shared_wram"), ("arm7_wram", "arm7_wram"), ("io_arm9", "io_arm9"),
+            ("io_arm7", "io_arm7"), ("palette", "palette"), ("vram", "vram"), ("oam", "oam"),
+            ("sram", "sram"),
+        ):
+            if key in st:
+                getattr(self, name)[:] = st[key]
+        if "arm9" in st:
+            self.arm9 = dict(st["arm9"]); self.arm9["r"] = list(st["arm9"].get("r", [0] * 16))
+        if "arm7" in st:
+            self.arm7 = dict(st["arm7"]); self.arm7["r"] = list(st["arm7"].get("r", [0] * 16))
+        self.buttons = st.get("buttons", 0)
+        self.frames = st.get("frames", self.frames)
+        self._render_frame()
+
+    def save_state(self, path=None):
+        import pickle
+        with open(path or (self.base_path + ".ndsstate"), "wb") as f:
+            pickle.dump(self.capture_state(), f, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def load_state(self, path=None):
+        import pickle
+        p = path or (self.base_path + ".ndsstate")
+        if not os.path.exists(p):
+            return False
+        with open(p, "rb") as f:
+            self.restore_state(pickle.load(f))
+        return True
+
+
+# MelonDS-style alias for callers that refer to the backend by name.
+MelonDS = NintendoDS
+
+
 def load_console(rom_path, sample_rate=44100):
     ext = os.path.splitext(rom_path)[1].lower()
     if ext in (".fds", ".fam", ".unf"):
@@ -11256,6 +11528,8 @@ def load_console(rom_path, sample_rate=44100):
         return GameBoy(rom_path, sample_rate)
     if ext == ".gba":
         return GameBoyAdvance(rom_path, sample_rate)
+    if ext == ".nds":
+        return NintendoDS(rom_path, sample_rate)
     if ext == ".nes":
         return NES(rom_path, sample_rate)
     with open(rom_path, "rb") as f:
@@ -12885,6 +13159,179 @@ def main():
               f"sdl2={_HAS_SDL2} sdl3={_HAS_SDL3}")
     arcade.run()
 
+# ---------------------------------------------------------------------------
+# Combined Project64-style Python frontend
+# ---------------------------------------------------------------------------
+# Project64-style names, mapped onto PythoNES' shared button bit layout.
+N64_BUTTON_A = BTN_A
+N64_BUTTON_B = BTN_B
+N64_BUTTON_Z = BTN_SELECT  # PythoNES' N64 backend reuses this bit for Z
+N64_BUTTON_START = BTN_START
+N64_BUTTON_UP = BTN_UP
+N64_BUTTON_DOWN = BTN_DOWN
+N64_BUTTON_LEFT = BTN_LEFT
+N64_BUTTON_RIGHT = BTN_RIGHT
+N64_BUTTON_L = 0
+N64_BUTTON_R = 0
+N64_BUTTON_C_UP = 0
+N64_BUTTON_C_DOWN = 0
+N64_BUTTON_C_LEFT = 0
+N64_BUTTON_C_RIGHT = 0
+
+ROM_EXTENSIONS = {".z64", ".n64", ".v64"}
+
+
+class Project64Python:
+    """Project64-style controller around ``NES.Nintendo64``."""
+
+    def __init__(self, rom_path: Union[str, os.PathLike], sample_rate: int = 44100):
+        self.rom_path = str(rom_path)
+        self.core = Nintendo64(self.rom_path, sample_rate=sample_rate)
+        self.paused = False
+
+    @classmethod
+    def open_rom(cls, rom_path: Union[str, os.PathLike], sample_rate: int = 44100) -> "Project64Python":
+        """Open a Nintendo 64 ROM. ``.z64`` big-endian ROMs are supported."""
+        path = Path(rom_path)
+        if path.suffix.lower() not in ROM_EXTENSIONS:
+            raise ValueError(f"Not a Nintendo 64 ROM extension: {path.suffix!r}; use .z64/.n64/.v64")
+        return cls(path, sample_rate=sample_rate)
+
+    @property
+    def title(self) -> str:
+        return self.core.title
+
+    @property
+    def width(self) -> int:
+        return self.core.width
+
+    @property
+    def height(self) -> int:
+        return self.core.height
+
+    @property
+    def frames(self) -> int:
+        return self.core.frames
+
+    def reset(self) -> None:
+        self.core.reset()
+
+    def set_buttons(self, buttons: int, pad: int = 0) -> None:
+        """Set button bitmask for controller ``pad``."""
+        self.core.set_buttons(pad, int(buttons) & 0xFFFFFFFF)
+
+    def press(self, buttons: int, pad: int = 0) -> None:
+        self.set_buttons(int(buttons) & 0xFFFFFFFF, pad=pad)
+
+    def release_all(self, pad: int = 0) -> None:
+        self.set_buttons(0, pad=pad)
+
+    def set_input(
+        self,
+        *,
+        a: bool = False,
+        b: bool = False,
+        z: bool = False,
+        start: bool = False,
+        up: bool = False,
+        down: bool = False,
+        left: bool = False,
+        right: bool = False,
+        pad: int = 0,
+    ) -> None:
+        """Set controller state using Project64-style boolean inputs.
+
+        This core exposes the subset supported by ``Nintendo64``; C/L/R buttons
+        are accepted by ``set_buttons`` only when the underlying core is extended.
+        """
+        bits = 0
+        if a:
+            bits |= N64_BUTTON_A
+        if b:
+            bits |= N64_BUTTON_B
+        if z:
+            bits |= N64_BUTTON_Z
+        if start:
+            bits |= N64_BUTTON_START
+        if up:
+            bits |= N64_BUTTON_UP
+        if down:
+            bits |= N64_BUTTON_DOWN
+        if left:
+            bits |= N64_BUTTON_LEFT
+        if right:
+            bits |= N64_BUTTON_RIGHT
+        self.set_buttons(bits, pad=pad)
+
+    def run_frame(self, draw: bool = True) -> None:
+        """Advance one video frame."""
+        if not self.paused:
+            self.core.run_frame(draw=draw)
+
+    def run_frames(self, count: int, draw: bool = False) -> None:
+        for _ in range(max(0, int(count))):
+            self.run_frame(draw=draw)
+
+    def get_rgba(self) -> np.ndarray:
+        """Return current frame as HxWx4 uint8 RGBA."""
+        return self.core.get_rgba()
+
+    def get_frame(self) -> np.ndarray:
+        return self.get_rgba()
+
+    def save_screenshot(self, path: Union[str, os.PathLike]) -> None:
+        """Save current frame as binary PPM (P6), no Pillow required."""
+        img = self.get_rgba()
+        h, w = img.shape[:2]
+        rgb = np.ascontiguousarray(img[:, :, :3], dtype=np.uint8)
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("wb") as f:
+            f.write(f"P6\n{w} {h}\n255\n".encode("ascii"))
+            f.write(rgb.tobytes())
+
+    def capture_state(self) -> dict:
+        return self.core.capture_state()
+
+    def restore_state(self, state: dict) -> None:
+        self.core.restore_state(state)
+
+    def save_state(self, path: Optional[Union[str, os.PathLike]] = None) -> None:
+        self.core.save_state(None if path is None else str(path))
+
+    def load_state(self, path: Optional[Union[str, os.PathLike]] = None) -> bool:
+        return self.core.load_state(None if path is None else str(path))
+
+    def save_battery(self) -> None:
+        self.core.save_battery()
+
+
+# Common short alias.
+Project64 = Project64Python
+
+
+def _main(argv: Optional[Iterable[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Headless Project64-style Python N64 frontend")
+    parser.add_argument("rom", help="Path to .z64/.n64/.v64 ROM")
+    parser.add_argument("--frames", type=int, default=60, help="Number of frames to run")
+    parser.add_argument("--sample-rate", type=int, default=44100)
+    parser.add_argument("--screenshot", help="Save screenshot as PPM")
+    parser.add_argument("--save-state", help="Save PythoNES state to this path")
+    parser.add_argument("--load-state", help="Load PythoNES state from this path before running")
+    parser.add_argument("--no-draw", action="store_true", help="Do not render frames while stepping")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    p64 = Project64Python.open_rom(args.rom, sample_rate=args.sample_rate)
+    if args.load_state:
+        p64.load_state(args.load_state)
+    p64.run_frames(args.frames, draw=not args.no_draw)
+    if args.screenshot:
+        p64.save_screenshot(args.screenshot)
+    if args.save_state:
+        p64.save_state(args.save_state)
+    p64.save_battery()
+    print(f"{p64.title}: ran {args.frames} frames, current frame={p64.frames}")
+    return 0
 
 if __name__ == "__main__":
     main()
