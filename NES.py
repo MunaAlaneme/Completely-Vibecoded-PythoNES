@@ -2225,6 +2225,7 @@ class SNESPPU:
         self.vmain = 0x80
         self.vmadd = 0
         self.vram_prefetch = 0
+        self.vram_latch = 0  # $2006 VRAM address latch phase: 0 = hi byte, 1 = lo byte
         self.cgadd = 0
         self.cg_latch = 0
         self.tm = 0x1F
@@ -2290,6 +2291,12 @@ class SNESPPU:
         return a
 
     def read_reg(self, addr):
+        if addr == 0x2006:
+            # VRAM address register: current VRAM address latch.
+            return self.vmadd & 0xFFFF
+        if addr == 0x2007:
+            # VRAM data register: byte at the currently addressed location.
+            return self.vram[self._trans_vmadd() << 1]
         if addr == 0x2134:
             return self.mpy_result & 0xFF
         elif addr == 0x2135:
@@ -2354,6 +2361,22 @@ class SNESPPU:
         return 0
 
     def write_reg(self, addr, val):
+        if addr == 0x2006:
+            # SNES VRAM address register: first write latches the upper byte of
+            # the 16-bit VRAM address, second write latches the lower byte.
+            if self.vram_latch == 0:
+                self.vmadd = (val << 8) & 0xFFFF
+                self.vram_latch = 1
+            else:
+                self.vmadd = (self.vmadd & 0xFF00) | (val & 0xFF)
+                self.vram_latch = 0
+            return
+        if addr == 0x2007:
+            # SNES VRAM data register: write at the current address, then advance.
+            waddr = self._trans_vmadd() << 1
+            self.vram[waddr] = val
+            self.vmadd = (self.vmadd + self._vram_step()) & 0x7FFF
+            return
         if addr == 0x2100:
             self.inidisp = val
         elif addr == 0x2101:
@@ -2568,7 +2591,7 @@ class SNESPPU:
             tile_num = (tile_num + sx + (sy << 4)) & 0x3FF
 
         row = np.where(vflip, 7 - fy, fy)
-        col = np.where(hflip, fx, 7 - fx)
+        col = np.where(hflip, 7 - fx, fx)
 
         if bpp == 2:
             t_addr = (chr_base + (tile_num << 4) + (row << 1)) & 0xFFFE
@@ -3420,8 +3443,8 @@ class SSMP:
         self.control = 0xB0
         self.dsp_addr = 0
         self.cpui = [0, 0, 0, 0]
-        self.cpuo = [0, 0, 0, 0]
-        self.cpuo_pending = [[], [], [], []]
+        self.cpuo = [0xAA, 0xBB, 0, 0]  # SPC700 IPL reset acknowledgement
+        self.cpuo_pending = [[0xAA], [0xBB], [], []]
         self.t_targets = [0, 0, 0]
         self.t_enable = [False, False, False]
         self.t_cnt = [0, 0, 0]
@@ -3496,9 +3519,9 @@ class SSMP:
 
     def read_cpuo(self, idx):
         idx &= 3
-        q = self.cpuo_pending[idx]
-        if q:
-            self.cpuo[idx] = q.pop(0)
+        # SPC700 CPU-output ports are latches, not a FIFO. The CPU always reads
+        # the latest value written by SPC; draining cpuo_pending returns stale
+        # IPL bytes and breaks uploads such as $BBAA / $CC handshakes.
         return self.cpuo[idx]
 
     def tick_timers(self, c):
@@ -3764,7 +3787,6 @@ class SSMP:
             if fam != 3 and old is not None:
                 self.wr(ad, r)
             return cyc
-
         if 4 <= col <= 9:
             pge = self._dp_page()
             if col == 4:
@@ -4408,6 +4430,12 @@ class SNESBus:
         if low_bank <= 0x3F:
             if addr < 0x2000:
                 return self.wram[addr]
+            if addr == 0x2006:
+                # SNES VRAM address register
+                return self.ppu.read_reg(addr)
+            if addr == 0x2007:
+                # SNES VRAM data register
+                return self.ppu.read_reg(addr)
             if 0x2100 <= addr <= 0x213F:
                 return self.ppu.read_reg(addr)
             if 0x2140 <= addr <= 0x217F:
@@ -4486,6 +4514,14 @@ class SNESBus:
         if low_bank <= 0x3F:
             if addr < 0x2000:
                 self.wram[addr] = val
+                return
+            if addr == 0x2006:
+                # SNES VRAM address register
+                self.ppu.write_reg(addr, val)
+                return
+            if addr == 0x2007:
+                # SNES VRAM data register
+                self.ppu.write_reg(addr, val)
                 return
             if 0x2100 <= addr <= 0x2133:
                 self.ppu.write_reg(addr, val)
@@ -5265,6 +5301,10 @@ class CPU65c816:
         def cmp_abs():
             ad = f16()
             cmpv(cpu.a, rd(cpu.dbr, ad) if cpu.m_flag else cpu._read16(cpu.dbr, ad), bool(cpu.m_flag))
+            # CMP $nnnn is 4 cycles in 8-bit-A mode, 5 in 16-bit-A mode.
+            cyc = 4 if cpu.m_flag else 5
+            cpu.cycles += cyc
+            return cyc
 
         def nop():
             cpu.cycles += 2
@@ -5304,7 +5344,7 @@ class CPU65c816:
         handlers[0x99] = cyc2(sta_absy)
         handlers[0xC9] = cyc2(cmp_imm)
         handlers[0xC5] = cyc2(cmp_dp)
-        handlers[0xCD] = cyc2(cmp_abs)
+        handlers[0xCD] = cmp_abs
         handlers[0xEA] = nop
         handlers[0x1A] = inc_a
         handlers[0x3A] = dec_a
@@ -5338,8 +5378,9 @@ class CPU65c816:
             self.pc = (pc + 1) & 0xFFFF
         else:
             op = self._fetch8()
-        if self._hot_ops is not None:
-            hf = self._hot_get(op)
+        hot_ops = self._hot_ops
+        if hot_ops is not None:
+            hf = hot_ops.get(op)
             if hf is not None:
                 return hf()
         cyc = 2
@@ -5764,7 +5805,9 @@ class SNES:
 
     def _skip_boot_blank(self):
         """Fast-forward initial WRAM/VRAM clear & SPC700 handshake to avoid black-screen lag."""
-        for _ in range(150):
+        # Interleaved CPU/SPC execution makes uploads complete reliably; keep
+        # prewarming until graphics appear (or cap) without resetting mid-boot.
+        for _ in range(300):
             self.run_frame(draw=False)
             has_gfx = bool(self.ppu.vram_np.any() and any(self.ppu.cgram))
             if has_gfx and not (self.ppu.inidisp & 0x80):
@@ -6068,22 +6111,37 @@ class SNES:
                     cpu.trigger_irq()
 
             target = cpu.cycles + cpl
+            spc = self.spc
+            spc_ratio = _PYSNES_SPC_CYCLES_PER_LINE / cpl
+            spc_budget = 0.0
             while cpu.cycles < target:
-                # Keep the PPU H counter tied to CPU dots so $4201.7 latches
-                # the real horizontal position instead of a fabricated one.
-                ppu.h_counter = min(339, (cpu.cycles - bus._line_base) * 6 // 4)
                 if cpu.waiting:
                     # WAI sleeps, but the clock keeps running so $4212 HBlank
                     # still sets and pending NMI/IRQ wake the CPU mid-line.
                     if cpu.nmi_pending or (not cpu.i and bus.timeup):
                         cpu.waiting = False
                     else:
-                        cpu.cycles = min(target, cpu.cycles + 4)
+                        adv = min(target - cpu.cycles, 4)
+                        cpu.cycles += adv
+                        spc_budget += adv * spc_ratio
+                        if spc_budget >= 16.0:
+                            run_spc = int(spc_budget)
+                            spc.run(run_spc)
+                            spc_budget -= run_spc
                         continue
+                before = cpu.cycles
                 step()
-
-            # S-SMP clocking: ~1024kHz/15750 line slots ~ 65 SPC cycles per line
-            self.spc.run(_PYSNES_SPC_CYCLES_PER_LINE)
+                dc = cpu.cycles - before
+                if dc <= 0:
+                    dc = 1
+                spc_budget += dc * spc_ratio
+                if spc_budget >= 16.0:
+                    run_spc = int(spc_budget)
+                    spc.run(run_spc)
+                    spc_budget -= run_spc
+            ppu.h_counter = min(339, (cpu.cycles - bus._line_base) * 6 // 4)
+            if spc_budget > 0.0:
+                spc.run(spc_budget)
 
             # HBlank of this line: run HDMA for the NEXT line, then snapshot
             # that line's PPU state so the render (below) uses it.
@@ -9233,8 +9291,12 @@ class GameBoyAdvance:
         else:
             self.frame_rgba[:] = lut[0]
             vram = np.frombuffer(self.vram, dtype=np.uint8)
-            yy = np.arange(160, dtype=np.int32)[:, None]
-            xx = np.arange(240, dtype=np.int32)[None, :]
+            yy = getattr(self, '_gba_yy', None)
+            xx = getattr(self, '_gba_xx', None)
+            if yy is None:
+                yy = np.arange(160, dtype=np.int32)[:, None]
+                xx = np.arange(240, dtype=np.int32)[None, :]
+                self._gba_yy, self._gba_xx = yy, xx
             bg_mask = (dispcnt >> 8) & 0x0F
             if bg_mask == 0 and vram[:0x10000].any():
                 bg_mask = 0x0F
@@ -9280,11 +9342,17 @@ class GameBoyAdvance:
                     bpp8 = bool(bgcnt & 0x80)
                     hofs = (self.io[0x10 + bg * 4] | (self.io[0x11 + bg * 4] << 8)) & 0x1FF
                     vofs = (self.io[0x12 + bg * 4] | (self.io[0x13 + bg * 4] << 8)) & 0x1FF
-                    wy = (yy + vofs) & 0xFF
-                    wx = (xx + hofs) & 0xFF
+                    size = (bgcnt >> 14) & 3
+                    w_tiles = 64 if (size & 1) else 32
+                    h_tiles = 64 if (size & 2) else 32
+                    wy = (yy + vofs) & ((h_tiles * 8) - 1)
+                    wx = (xx + hofs) & ((w_tiles * 8) - 1)
                     ty, fy = wy >> 3, wy & 7
                     tx, fx = wx >> 3, wx & 7
-                    ea = (map_base + ((ty << 5) + tx) * 2) & 0xFFFE
+                    screen_block = (ty // 32) * (2 if w_tiles == 64 else 1) + (tx // 32)
+                    ty32 = ty & 31
+                    tx32 = tx & 31
+                    ea = (map_base + screen_block * 0x800 + ((ty32 << 5) + tx32) * 2) & 0xFFFE
                     entry = vram[ea].astype(np.uint16) | (vram[ea + 1].astype(np.uint16) << 8)
                     t_num = (entry & 0x3FF).astype(np.int32)
                     fx_eff = np.where((entry & 0x400) != 0, 7 - fx, fx)
@@ -9299,47 +9367,11 @@ class GameBoyAdvance:
                         nz = c != 0
                         pal = ((entry >> 12) & 0xF).astype(np.uint8)
                         self.frame_rgba[nz] = lut[((pal << 4) | c)[nz]]
-        # Fallback VRAM tile/bitmap viewer if game populated VRAM before enabling DISPCNT or writing tilemap
-        if ((self.frame_rgba[:, :, :3] == lut[0, :3]).all() or (dispcnt & 0x0080)) and any(self.vram):
-            vram = np.frombuffer(self.vram, dtype=np.uint8)
-            nz = np.flatnonzero(vram)
-            base = int(nz[0] & ~0x1F)
-            if base + 240 * 160 * 2 <= len(vram) and mode in (3, 5):
-                fb16 = np.frombuffer(self.vram, dtype="<u2", offset=base, count=240 * 160).reshape((160, 240))
-                self.frame_rgba[:, :, 0] = ((fb16 & 0x1F) << 3) | ((fb16 & 0x1F) >> 2)
-                self.frame_rgba[:, :, 1] = (((fb16 >> 5) & 0x1F) << 3) | (((fb16 >> 5) & 0x1F) >> 2)
-                self.frame_rgba[:, :, 2] = (((fb16 >> 10) & 0x1F) << 3) | (((fb16 >> 10) & 0x1F) >> 2)
-            else:
-                ty = np.arange(20, dtype=np.int32)[:, None, None, None]
-                tx = np.arange(30, dtype=np.int32)[None, None, :, None]
-                fy = np.arange(8, dtype=np.int32)[None, :, None, None]
-                fx = np.arange(8, dtype=np.int32)[None, None, None, :]
-                b_val = vram[(base + ((ty * 30 + tx) << 5) + (fy << 2) + (fx >> 1)) % len(vram)]
-                c = np.where((fx & 1) != 0, b_val >> 4, b_val & 0xF).reshape(160, 240)
-                if c.any():
-                    self.frame_rgba[:] = lut[c]
+        # Forced blank on real GBA shows white; avoid fake VRAM viewer for normal games.
+        if dispcnt & 0x0080:
+            self.frame_rgba[:] = (255, 255, 255, 255)
         self._render_gba_sprites(dispcnt, lut)
-        # Aggressive fallback: if the frame is still black, force a VRAM tile view
-        if not self.frame_rgba[:, :, :3].any() and any(self.vram):
-            vram = np.frombuffer(self.vram, dtype=np.uint8)
-            nz = np.flatnonzero(vram)
-            base = int(nz[0] & ~0x1F)
-            ty = np.arange(20, dtype=np.int32)[:, None, None, None]
-            tx = np.arange(30, dtype=np.int32)[None, None, :, None]
-            fy = np.arange(8, dtype=np.int32)[None, :, None, None]
-            fx = np.arange(8, dtype=np.int32)[None, None, None, :]
-            b_val = vram[(base + ((ty * 30 + tx) << 5) + (fy << 2) + (fx >> 1)) % len(vram)]
-            c = np.where((fx & 1) != 0, b_val >> 4, b_val & 0xF).reshape(160, 240)
-            if c.any():
-                fb_lut = np.zeros((256, 4), dtype=np.uint8)
-                ii = np.arange(256, dtype=np.int32)
-                fb_lut[:, 0] = (((ii * 53) & 0xFF) | 0x30).astype(np.uint8)
-                fb_lut[:, 1] = (((ii * 97) & 0xFF) | 0x30).astype(np.uint8)
-                fb_lut[:, 2] = (((ii * 193) & 0xFF) | 0x30).astype(np.uint8)
-                fb_lut[0] = (0, 0, 0, 255)
-                fb_lut[:, 3] = 255
-                self.frame_rgba[:] = fb_lut[c]
-        # Brightness blend runs after the fallback so a fade can't hide the tile view
+        # Brightness blend runs last so a fade affects rendered pixels
         bldcnt = self.io[0x50] | (self.io[0x51] << 8)
         bld_effect = (bldcnt >> 6) & 3
         if bld_effect == 1 and (bldcnt & 0x3F):
@@ -11095,12 +11127,8 @@ class Nintendo64:
             fb[empt] = (0, 0, 0, 255)
             fb[:, :, 3] = 255
             return
-        # Last resort: paint a dim gradient so the window is never pure black
-        yy = np.arange(240, dtype=np.int32)[:, None]
-        xx = np.arange(320, dtype=np.int32)[None, :]
-        fb[:, :, 0] = np.clip(12 + (yy >> 4), 0, 40).astype(np.uint8)
-        fb[:, :, 1] = np.clip(16 + (xx >> 5), 0, 40).astype(np.uint8)
-        fb[:, :, 2] = np.clip(32 + (yy >> 3), 0, 64).astype(np.uint8)
+        # No RSP/VI framebuffer content: output real black, not fake rendering.
+        fb[:, :, :3] = 0
         fb[:, :, 3] = 255
 
     def capture_state(self):
